@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Mac Watchkeep: local security observations and optional Signal digests."""
 import argparse
+import base64
 import collections
 import datetime as dt
 import fcntl
@@ -238,43 +239,51 @@ def native_audit(state, now):
     state["unified_seen"]=dict(list(keep.items())[-5000:])
     return out
 
-def parse_time(value):
-    value=re.sub(r"([+-]\d{2})(\d{2})$",r"\1:\2",value)
-    stamp=dt.datetime.fromisoformat(value.replace("Z","+00:00"))
-    return stamp.timestamp()
+REPORT_BYTES = 2 * 1024 * 1024
+REPORT_FILES = 128
 
-def report_rows(root, first, last):
-    current=dt.datetime.fromtimestamp(first,UTC).date()
-    end=dt.datetime.fromtimestamp(last,UTC).date()
-    files=[]
-    while current<=end:
-        date=current.strftime("%Y%m%d")
-        files.extend(sorted(root.glob(f"events-{date}*.jsonl")))
-        current+=dt.timedelta(days=1)
-    results=collections.deque(maxlen=3000)
-    for path in files:
-        with path.open(encoding="utf-8") as stream:
-            for line in stream:
-                try:
-                    row=json.loads(line)
-                    if first < parse_time(row["time"]) <= last:
-                        results.append(row)
-                except (ValueError,KeyError,TypeError):
-                    continue
-    return list(results)
+
+def report_payload(root, first, last):
+    oldest = dt.datetime.fromtimestamp(first, UTC).date()
+    day = dt.datetime.fromtimestamp(last, UTC).date()
+    parts = []
+    remaining = REPORT_BYTES
+    file_budget = REPORT_FILES
+    while day >= oldest and remaining and file_budget:
+        date = day.strftime("%Y%m%d")
+        active = root / f"events-{date}.jsonl"
+        rotated = sorted(root.glob(f"events-{date}-*.jsonl"), reverse=True)
+        for path in [active, *rotated]:
+            try:
+                private(path)
+                with path.open("rb") as stream:
+                    size = stream.seek(0, os.SEEK_END)
+                    start = max(size - remaining, 0)
+                    stream.seek(start)
+                    block = stream.read(min(size, remaining))
+            except FileNotFoundError:
+                continue
+            file_budget -= 1
+            remaining -= len(block)
+            if start:
+                _, _, block = block.partition(b"\n")
+            if block:
+                parts.append(base64.b64encode(block).decode("ascii"))
+            if not remaining or not file_budget:
+                break
+        day -= dt.timedelta(days=1)
+    return {"title": "Mac Watchkeep security digest", "chunks": parts[::-1],
+            "start": first, "end": last, "limit_reached": not remaining or not file_budget}
 
 SANDBOX = ('(version 1)(allow default)(deny network*)(deny file-write*)'
            '(deny process-fork)(deny file-read* (subpath "/Users") (subpath "/Volumes") '
            '(subpath "/private/var/db") (subpath "/private/var/log"))')
 
 
-def safe_digest(rows):
+def safe_digest(report_input):
     guard = Path(__file__).with_name("reportguard.py")
     private(guard)
-    payload = json.dumps({"title":"Mac Watchkeep security digest","rows":rows},ensure_ascii=True)
-    while len(payload) > 4*1024*1024:
-        rows = rows[len(rows)//4+1:]
-        payload = json.dumps({"title":"Mac Watchkeep security digest","rows":rows},ensure_ascii=True)
+    payload = json.dumps(report_input, ensure_ascii=True)
     with tempfile.TemporaryDirectory(prefix="watchkeep-sanitizer-") as tmp:
         os.chmod(tmp,0o755)
         result=subprocess.run(
@@ -323,8 +332,14 @@ def execute(cfg, root, test=False):
         if not cfg.get("signal"):
             raise SystemExit("Signal is not configured.")
         test_report=root/"test-report.jsonl"
-        test_report.write_text('{"kind":"watchkeep_delivery_test"}\n')
-        if not signal_send(cfg,test_report,"Mac Watchkeep test. Attached is a synthetic event."):
+        message, rows = safe_digest({
+            "title": "Mac Watchkeep synthetic test",
+            "rows": [{"kind": "watchkeep_delivery_test"}],
+        })
+        with test_report.open("w", encoding="utf-8") as stream:
+            for row in rows:
+                stream.write(json.dumps(row, ensure_ascii=True) + "\n")
+        if not signal_send(cfg, test_report, message):
             raise SystemExit("Signal did not confirm test submission.")
         print("Signal accepted the synthetic attachment.")
         return
@@ -348,7 +363,7 @@ def execute(cfg, root, test=False):
     if now-state["last_report"]>=cfg["report_hours"]*3600:
         report=root/f"report-{time.time_ns()}.jsonl"
         try:
-            message,rows=safe_digest(report_rows(root,state["last_report"],now))
+            message,rows=safe_digest(report_payload(root, state["last_report"], now))
         except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired):
             append(root,[{"time":now_iso(),"kind":"isolated_report_failed"}],now)
             atomic_json(state_path,state)

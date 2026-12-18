@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Sanitize structured events and render the Signal digest. Input is data only."""
+import base64
 import collections
 import datetime as dt
 import ipaddress
@@ -83,11 +84,37 @@ def sanitize(row):
             clean[key]=safe
     return clean or None
 
+def report_records(payload):
+    if "chunks" not in payload:
+        return payload["rows"], 0
+    rows = collections.deque(maxlen=MAX_ROWS)
+    malformed = 0
+    for chunk in payload["chunks"]:
+        for line in base64.b64decode(chunk, validate=True).split(b"\n"):
+            if not line:
+                continue
+            if len(line) > 16 * 1024:
+                malformed += 1
+                continue
+            try:
+                row = json.loads(line)
+                value = row["time"]
+                stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    raise ValueError("timezone required")
+                if payload["start"] < stamp.timestamp() <= payload["end"]:
+                    rows.append(row)
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+                malformed += 1
+    return list(rows), malformed
+
+
 def render(payload):
-    if not isinstance(payload,dict) or not isinstance(payload.get("rows"),list):
+    if not isinstance(payload,dict) or not isinstance(payload.get("chunks", payload.get("rows")),list):
         raise ValueError("Expected a structured report.")
-    rows=payload["rows"][-MAX_ROWS:]
-    clean, held=[],0
+    rows, held = report_records(payload)
+    clean = []
+    rows = rows[-MAX_ROWS:]
     for row in rows:
         safe=sanitize(row)
         if safe is None: held+=1
@@ -102,6 +129,8 @@ def render(payload):
         kind=row.get("kind",row.get("category",row.get("event","observation"))).replace("_"," ")
         value=row.get("source_ip") or row.get("source_address") or row.get("remote") or row.get("address") or row.get("process","")
         text.append(f"- {kind}"+(f": {value}" if value else ""))
+    if payload.get("limit_reached"):
+        text.append("Input cap reached. Earlier records may be omitted.")
     text.append("Sanitized JSON Lines attached. Full source logs stay local.")
     header={"kind":"digest_header","included":len(clean),"held_back":held}
     return {"text":"\n".join(text)[:1900],"rows":[header]+clean}

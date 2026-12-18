@@ -40,7 +40,7 @@ The wizard uses an existing, authorized **signal-cli** account and an unprivileg
 
 The wizard prints an optional test command. It sends one **synthetic** record with an attachment. Signal acceptance does not establish that the recipient read the message. Your firewall must permit the configured sender to reach Signal, including its attachment service. The watcher does not change firewall rules or open ports.
 
-Signal receives a readable summary in the body and sanitized JSON Lines in the attachment. The report filter runs as an unprivileged subprocess with network and filesystem writes denied. It parses JSON as data, accepts only known fields, and holds back records containing suspicious constructs. This reduces exposure; it does not prove the underlying machine or message is safe. If the sandbox or filter fails, no digest is sent. The filter requires macOS `sandbox-exec` and `/usr/bin/python3`.
+Signal receives a readable summary and a sanitized JSON Lines attachment. The privileged collector reads a bounded byte window from retained Watchkeep files and passes it to a separate, unprivileged report parser. That subprocess decodes JSON, checks timestamps, and selects allowed fields. Log text is data and is never passed to a shell. The sandbox limits the impact of a parser bug by denying network access, filesystem writes, and additional process creation. The collector's separate macOS Unified Log query is outside that sandbox. If the report sandbox or filter fails, the job sends no digest and keeps the source logs local. The filter requires macOS `sandbox-exec` and `/usr/bin/python3`.
 
 The sender saves its checkpoint **before** submitting a report. If it crashes or delivery is uncertain, the report stays local and is not retried automatically. This prevents automatic duplicate sends at the cost of a possible missed alert. A digest includes up to 3,000 recent records.
 
@@ -54,3 +54,43 @@ The sender saves its checkpoint **before** submitting a report. If it crashes or
 ## Roadmap
 
 **v2 is planned after the release of AEGIS monitoring for Linux and macOS.** The v1 release runs independently.
+
+## Log integrity
+
+The standalone [log integrity companion](LOG-INTEGRITY.md) checks SHA-256
+of configured append-only files. It records deletion, truncation, rewriting and
+unverified rotation. Its database retains alert IDs for a notification
+consumer. The companion makes no network calls. It requires its own enrollment
+and schedule.
+
+## Resource use
+
+Watchkeep runs on a timer and exits between samples, so it keeps no persistent
+Python process in memory. A default sample calls macOS process, socket and
+Unified Log tools. Their work varies with machine load and log volume. The
+12-hour digest reads at most 2 MiB or 128 retained files per report and selects
+up to 3,000 records. The 256 MiB retention cap covers Watchkeep event and report
+files. macOS logs, Signal data and the companion SQLite database are separate.
+
+Synthetic SSH benchmark on an Apple Silicon Mac running macOS 15.8.3,
+excluding Signal and the full live collector. The digest uses 3,000 generated
+events. A separate test on the same Mac confirmed the native sandbox filtered
+a synthetic record containing command syntax.
+
+| Operation | Wall time | CPU time |
+| --- | ---: | ---: |
+| Check an unchanged file | 86 ms | 84 ms |
+| Recheck an 8 MiB log after an append | 92 ms | 90 ms |
+| Parse and sanitize a 3,000-event digest | 111 ms | 109 ms |
+
+Peak RSS across the benchmark subprocesses was 20 MiB. The companion reads
+changed files in 1 MiB chunks. Active log size drives its disk reads. The
+companion defaults to a five-minute interval in its LaunchAgent generator.
+These figures describe the benchmark only. Production macOS sampling and the
+Signal client require separate measurements.
+
+## Verification
+
+Run `python3 -B test-reportguard.py` and
+`python3 -B test-log-integrity.py`. The synthetic Signal test runs
+the same report sanitizer and sends one labeled message with an attachment.
