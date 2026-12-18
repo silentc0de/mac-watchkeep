@@ -81,8 +81,11 @@ def install(config, interval):
     (INSTALL/"state").mkdir(mode=0o700)
     code=INSTALL/"watchkeep.py"
     config_file=INSTALL/"config.json"
+    guard=INSTALL/"reportguard.py"
     shutil.copyfile(Path(__file__).with_name("watchkeep.py"),code)
     code.chmod(0o600)
+    shutil.copyfile(Path(__file__).with_name("reportguard.py"),guard)
+    guard.chmod(0o600)
     watchkeep.atomic_json(config_file,config)
     args=[str(interpreter),"-I","-B",str(code),"--config",str(config_file)]
     job={"Label":LABEL,"ProgramArguments":args,"WorkingDirectory":str(INSTALL),
@@ -105,6 +108,8 @@ def main():
         raise SystemExit("Run on macOS using sudo and a root-owned Python 3.9+ interpreter.")
     if INSTALL.exists() or INSTALL.is_symlink() or PLIST.exists() or PLIST.is_symlink():
         raise SystemExit("An installation already exists. Preserve its configuration and state before reinstalling.")
+    if not Path("/usr/bin/sandbox-exec").is_file() or not Path("/usr/bin/python3").is_file():
+        raise SystemExit("The report sanitizer requires macOS sandbox-exec and /usr/bin/python3.")
     os.umask(0o077)
     print("Mac Watchkeep setup")
     print("Personal settings stay in a private configuration file outside this repository.")

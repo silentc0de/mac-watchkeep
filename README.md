@@ -40,6 +40,8 @@ The wizard uses an existing, authorized **signal-cli** account and an unprivileg
 
 The wizard prints an optional test command. It sends one **synthetic** record with an attachment. Signal acceptance does not establish that the recipient read the message. Your firewall must permit the configured sender to reach Signal, including its attachment service. The watcher does not change firewall rules or open ports.
 
+Signal receives a readable summary in the body and sanitized JSON Lines in the attachment. The report filter runs as an unprivileged subprocess with network and filesystem writes denied. It parses JSON as data, accepts only known fields, and holds back records containing suspicious constructs. This reduces exposure; it does not prove the underlying machine or message is safe. If the sandbox or filter fails, no digest is sent. The filter requires macOS `sandbox-exec` and `/usr/bin/python3`.
+
 The sender saves its checkpoint **before** submitting a report. If it crashes or delivery is uncertain, the report stays local and is not retried automatically. This prevents automatic duplicate sends at the cost of a possible missed alert. A digest includes up to 3,000 recent records.
 
 ## Limits and maintenance

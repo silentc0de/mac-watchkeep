@@ -263,6 +263,30 @@ def report_rows(root, first, last):
                     continue
     return list(results)
 
+SANDBOX = ('(version 1)(allow default)(deny network*)(deny file-write*)'
+           '(deny process-fork)(deny file-read* (subpath "/Users") (subpath "/Volumes") '
+           '(subpath "/private/var/db") (subpath "/private/var/log"))')
+
+
+def safe_digest(rows):
+    guard = Path(__file__).with_name("reportguard.py")
+    private(guard)
+    payload = json.dumps({"title":"Mac Watchkeep security digest","rows":rows},ensure_ascii=True)
+    while len(payload) > 4*1024*1024:
+        rows = rows[len(rows)//4+1:]
+        payload = json.dumps({"title":"Mac Watchkeep security digest","rows":rows},ensure_ascii=True)
+    with tempfile.TemporaryDirectory(prefix="watchkeep-sanitizer-") as tmp:
+        os.chmod(tmp,0o755)
+        result=subprocess.run(
+            ["/usr/bin/sudo","-n","-u","nobody","/usr/bin/sandbox-exec","-p",SANDBOX,
+             "/usr/bin/python3","-I","-S","-B","-c",guard.read_text(encoding="utf-8")],
+            input=payload,text=True,capture_output=True,timeout=20,cwd=tmp)
+    if result.returncode:
+        raise RuntimeError("Report sanitizer failed; no report was transmitted.")
+    output=json.loads(result.stdout)
+    return output["text"],output["rows"]
+
+
 def signal_send(cfg, report, text):
     target=cfg["signal"]
     uid=int(run(["/usr/bin/id","-u",target["run_as"]]).stdout)
@@ -322,8 +346,13 @@ def execute(cfg, root, test=False):
         events.append({"time":now_iso(),"kind":"collector_unavailable","collector":"integrity"})
     append(root,events,now)
     if now-state["last_report"]>=cfg["report_hours"]*3600:
-        report=root/f"report-{int(now)}.jsonl"
-        rows=report_rows(root,state["last_report"],now)
+        report=root/f"report-{time.time_ns()}.jsonl"
+        try:
+            message,rows=safe_digest(report_rows(root,state["last_report"],now))
+        except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired):
+            append(root,[{"time":now_iso(),"kind":"isolated_report_failed"}],now)
+            atomic_json(state_path,state)
+            return
         with report.open("x",encoding="utf-8") as stream:
             header={"kind":"report_header","window_start":state["last_report"],"window_end":now,
                     "selected_event_limit":3000,"santa_extension":state.get("integrity",{}).get("santa_extension")}
@@ -333,7 +362,7 @@ def execute(cfg, root, test=False):
         atomic_json(state_path,state)
         if cfg.get("signal"):
             try:
-                ok=signal_send(cfg,report,f"Mac Watchkeep security digest: {len(rows)} observations attached.")
+                ok=signal_send(cfg,report,message)
             except (OSError,ValueError,subprocess.TimeoutExpired):
                 ok=False
             state["last_delivery"]="accepted" if ok else "unconfirmed"
